@@ -1,13 +1,10 @@
 import logging
 import re
-from itertools import islice
 from time import time
-from typing import Callable
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-from more_itertools import chunked
 
 from csv_detective.format import Format, get_leaf_formats
 from csv_detective.parsing.csv import CHUNK_SIZE
@@ -16,6 +13,9 @@ from csv_detective.utils import display_logs_depending_process_time
 # above this threshold, a column is not considered categorical
 MAX_NUMBER_CATEGORICAL_VALUES = 25
 RATIO_CATEGORICAL_VALUES = 0.05
+# the file is re-read by batches of that many chunks: each add() realigns the running index, which
+# holds every distinct value seen so far, so counting once per chunk would dominate the reading
+CHUNKS_PER_BATCH = 10
 
 
 def handle_empty_columns(return_table: pd.DataFrame):
@@ -25,169 +25,108 @@ def handle_empty_columns(return_table: pd.DataFrame):
             return_table[col] = 0.0
 
 
-def test_col_val(
-    serie: pd.Series,
-    format: Format,
-    *,
-    skipna: bool = True,
-    limited_output: bool = False,
-    zero_if_too_low: bool = True,
-    verbose: bool = False,
-) -> float:
-    """Tests values of the serie using format.func.
-         - skipna : if True indicates that NaNs are considered True
-    for the serie to be detected as a certain format
+def count_values(serie: pd.Series) -> pd.Series:
+    """How many times the column holds each of its distinct values."""
+    return serie.value_counts(dropna=False)
+
+
+def _testable_values(values: pd.Series, skipna: bool) -> pd.Series:
+    # NaNs are not values to test: with skipna they don't count at all, and without they are
+    # failures, which is what any format would return on them anyway
+    if skipna:
+        values = values[values.index.notna()]
+    # most frequent first, so that a format that does not fit the column runs out of its failure
+    # budget in as few tests as possible
+    return values.sort_values(ascending=False)
+
+
+def score_column(values: pd.Series, total: float, format: Format) -> float:
+    """The share of the column the format reads, 0.0 if it cannot reach its own proportion.
+
+    `values` counts every distinct value of the *whole* column, so the total is known up front:
+    that is what lets us give up as soon as the failures put the threshold out of reach, instead
+    of reading every value of every column for every format.
     """
-    if verbose:
-        start = time()
-
-    # TODO : change for a cleaner method and only test columns in modules labels
-    def apply_test_func(serie: pd.Series, test_func: Callable, _range: int):
-        return serie.sample(n=_range).apply(test_func)
-
-    try:
-        if skipna:
-            serie = serie.dropna()
-        ser_len = len(serie)
-        if serie.count() == 0:
-            # being here means the whole column is NaN, so if skipna it's a pass
-            return 1.0 if skipna else 0.0
-        if not limited_output or format.proportion < 1:
-            # we want or have to go through the whole column to have the proportion
-            value_counts = serie.value_counts()
-            unique_results = value_counts.index.to_series().apply(format.func)
-            result: float = (unique_results * value_counts.values).sum() / ser_len
-            return 0.0 if result < format.proportion and zero_if_too_low else result
-        else:
-            # the whole column has to be valid so we have early stops (1 then 5 rows)
-            # to not waste time if directly unsuccessful
-            for _range in [
-                min(1, ser_len),
-                min(5, ser_len),
-            ]:
-                if not all(apply_test_func(serie, format.func, _range)):
-                    return 0.0
-            return float(all(format.func(v) for v in serie.unique()))
-    finally:
-        if verbose and time() - start > 3:
-            display_logs_depending_process_time(
-                f"\t/!\\ Column '{serie.name}' took too long ({round(time() - start, 3)}s)",
-                time() - start,
-            )
+    max_failures = (1 - format.proportion) * total
+    failing = 0
+    for value, count in values.items():
+        if not format.func(value):
+            failing += count
+            if failing > max_failures:
+                return 0.0
+    return 1 - failing / total
 
 
-def _test_column_with_linked_checks(
-    serie: pd.Series,
-    formats: dict[str, Format],
-    leaf_formats: dict[str, Format],
-    *,
-    skipna: bool,
-    limited_output: bool,
-    zero_if_too_low: bool,
-    verbose: bool,
-) -> dict[str, float]:
-    """Score every format for one column while avoiding redundant checks.
-
-    Some formats are more specific versions of others (e.g.
-    ``float`` → ``latitude_wgs`` → ``latitude_wgs_fr_metropole``), linked
-    through each format's ``parent`` attribute. Instead of running every
-    format's value test independently, we:
-
-    1. Test only *leaf* formats first (most specific end of each chain, e.g.
-       ``latitude_wgs_fr_metropole`` — not ``float``, which is above it).
-    2. Walk up each leaf's parent chain. For each parent not yet scored:
-       - reuse the child's score for the parent if it is >= the parent's
-         ``proportion`` (skip the parent test);
-       - otherwise retest the parent (child failed, or score too low for the
-         parent's ``proportion``).
-
-    This saves work when a column matches a specialized format: one float
-    check instead of three, for example. Copying the child score to the parent
-    is an approximation (many floats are not valid latitudes) but is much
-    faster than testing every format on every column.
-    """
-    results: dict[str, float] = {}
-
-    # Step 1: run the expensive column test on every leaf format.
-    for format_name, format in leaf_formats.items():
-        results[format_name] = test_col_val(
-            serie,
-            format,
-            skipna=skipna,
-            limited_output=limited_output,
-            zero_if_too_low=zero_if_too_low,
-            verbose=verbose,
-        )
-
-    # Step 2: walk up parent chains, best-matching leaves first (highest
-    # match rate). Shared parents (e.g. float) get scored once, not retested.
-    for format_name, _score in reversed(sorted(results.items(), key=lambda item: item[1])):
-        current = format_name
-        parent_name = formats[current].parent
-        while parent_name is not None and parent_name in formats:
-            if parent_name in results:
-                break  # another leaf already scored this parent
-            # Reuse the child's score for the parent if it is >= the parent's
-            # proportion; otherwise retest the parent.
-            if results[current] >= formats[parent_name].proportion:
-                results[parent_name] = results[current]
-            else:
-                # Child failed, or score too low for parent's stricter threshold
-                # (e.g. child 85% with proportion 0.8, parent needs 100%).
-                results[parent_name] = test_col_val(
-                    serie,
-                    formats[parent_name],
-                    skipna=skipna,
-                    limited_output=limited_output,
-                    zero_if_too_low=zero_if_too_low,
-                    verbose=verbose,
-                )
-            current = parent_name
-            parent_name = formats[current].parent
-
-    missing = set(formats) - set(results)
-    assert not missing, f"Formats not scored: {missing}"
-    return {name: results[name] for name in formats}
-
-
-def test_col(
-    table: pd.DataFrame,
+def score_columns(
+    col_values: dict[str, pd.Series],
     formats: dict[str, Format],
     *,
-    limited_output: bool,
     skipna: bool = True,
-    zero_if_too_low: bool = True,
+    skipped_labels: dict[str, set[str]] | None = None,
+    known_columns: dict[str, str] | None = None,
     verbose: bool = False,
 ) -> pd.DataFrame:
+    """Scores every column against every format, from the value counts of the whole file.
+
+    `skipped_labels` lists, per column, the formats that are out of the running whatever the
+    values hold, so that the expensive field tests are not run on them.
+
+    Some formats are more specific versions of others (``float`` → ``latitude_wgs`` →
+    ``latitude_wgs_fr_metropole``), linked through their ``parent``. Only the most specific ones
+    are scored up front; a parent then takes its child's score when that score reaches the
+    parent's proportion, and is scored itself otherwise. That saves the float test on a column of
+    latitudes, at the cost of an approximation: the parent may read a few more values than its
+    child.
+    """
     if verbose:
         start = time()
-        logging.info("Testing columns to get formats")
-    leaf_formats = get_leaf_formats(formats)
-    column_results: dict[str, dict[str, float]] = {}
-    nb_cols = len(table.columns)
-    for idx, column in enumerate(table.columns):
-        if verbose:
-            start_col = time()
-            logging.info(f"\t- Starting with column '{column}' ({idx + 1}/{nb_cols})")
-        column_results[column] = _test_column_with_linked_checks(
-            table[column],
-            formats,
-            leaf_formats,
-            skipna=skipna,
-            limited_output=limited_output,
-            zero_if_too_low=zero_if_too_low,
-            verbose=verbose,
-        )
-        if verbose:
+        logging.info("Scoring columns against every format")
+    leaf_labels = list(get_leaf_formats(formats))
+    column_scores: dict[str, dict[str, float]] = {}
+    for col, raw_values in col_values.items():
+        start_col = time()
+        values = _testable_values(raw_values, skipna)
+        total = values.sum()
+        if not total:
+            # an empty column fits every format, including the ones we would otherwise skip:
+            # handle_empty_columns needs to see them all agree to settle the case
+            column_scores[col] = dict.fromkeys(formats, 1.0)
+            continue
+        skipped = (skipped_labels or {}).get(col, set())
+        known_label = (known_columns or {}).get(col)
+
+        def score(label: str) -> float:
+            if label == known_label:
+                # the file's own metadata already tells us this column is of that type
+                return 1.0
+            if label in skipped:
+                return 0.0
+            return score_column(values, total, formats[label])
+
+        scores = {label: score(label) for label in leaf_labels}
+        # best-matching leaves first, so that a parent shared by several leaves (float) takes the
+        # score of the one that reads the column best
+        for label in sorted(scores, key=scores.__getitem__, reverse=True):
+            child, parent = label, formats[label].parent
+            while parent is not None and parent in formats and parent not in scores:
+                takes_child_score = (
+                    parent != known_label
+                    and parent not in skipped
+                    and scores[child] >= formats[parent].proportion
+                )
+                scores[parent] = scores[child] if takes_child_score else score(parent)
+                child, parent = parent, formats[parent].parent
+        column_scores[col] = scores
+        if verbose and time() - start_col > 3:
             display_logs_depending_process_time(
-                f'\t> Done with column "{column}" in {round(time() - start_col, 3)}s',
+                f"\t/!\\ Column '{col}' took too long ({round(time() - start_col, 3)}s)",
                 time() - start_col,
             )
     if verbose:
         display_logs_depending_process_time(
-            f"Done testing columns in {round(time() - start, 3)}s", time() - start
+            f"Done scoring columns in {round(time() - start, 3)}s", time() - start
         )
-    return pd.DataFrame(column_results)
+    return pd.DataFrame(column_scores, index=list(formats), columns=list(col_values), dtype=float)
 
 
 def test_label(columns: list[str], formats: dict[str, Format], verbose: bool = False):
@@ -212,82 +151,24 @@ def test_label(columns: list[str], formats: dict[str, Format], verbose: bool = F
     return return_table
 
 
-def _build_remaining_tests_per_col(
-    return_table: pd.DataFrame,
-    mandatory_label_skip: dict[str, set[str]],
-    known_columns: dict[str, str] = {},
-) -> dict[str, list[str]]:
-    # returns a dict with the table's columns as keys and the list of remaining format labels to apply
-    return {
-        col: [
-            fmt_label
-            for fmt_label in return_table.index
-            # for parquet we know for sure some column types
-            if known_columns.get(col) != fmt_label
-            and return_table.loc[fmt_label, col] > 0
-            and fmt_label not in mandatory_label_skip.get(col, set())
-        ]
-        for col in return_table.columns
-    }
-
-
-def _apply_proportion_thresholds(
-    return_table: pd.DataFrame,
-    formats: dict[str, Format],
-) -> None:
-    """Zero scores still below format.proportion after full-file aggregation.
-
-    Chunk scoring may keep fractional scores (zero_if_too_low=False) so formats
-    are not eliminated mid-file; the global proportion requirement is enforced here.
-    """
-    for label, fmt in formats.items():
-        if label not in return_table.index:
-            continue
-        below = return_table.loc[label] < fmt.proportion
-        return_table.loc[label, below] = 0.0
-
-
 def test_col_chunks(
     table: pd.DataFrame,
     file_path: str,
     analysis: dict,
     formats: dict[str, Format],
-    limited_output: bool,
     skipna: bool = True,
     na_values: list[str] | None = None,
     verbose: bool = False,
 ) -> tuple[pd.DataFrame, dict, dict[str, pd.Series]]:
     if verbose:
         start = time()
-        logging.info("Testing columns to get formats on chunks")
-
-    # analysing the sample to get a first guess
-    return_table = test_col(
-        table,
-        formats,
-        limited_output=limited_output,
-        zero_if_too_low=False,  # we don't know the valid/invalid repartition of the values in the whole table
-        skipna=skipna,
-        verbose=verbose,
-    )
-    # mandatory_label formats are zeroed out at the end if the label doesn't match,
-    # so there's no point running the expensive field tests on those columns
-    mandatory_label_skip: dict[str, set[str]] = {
-        col: {
-            fmt_label
-            for fmt_label, fmt in formats.items()
-            if fmt.mandatory_label and fmt.is_valid_label(col) == 0
-        }
-        for col in table.columns
-    }
-    handle_empty_columns(return_table)
-    empty_cols = {col for col in table.columns if table[col].dropna().empty}
-    remaining_tests_per_col = _build_remaining_tests_per_col(return_table, mandatory_label_skip)
+        logging.info("Reading the file to count the values of each column")
 
     # hashing rows to get nb_duplicates
-    row_hashes_count = pd.util.hash_pandas_object(table, index=False).value_counts()
+    row_hashes_count = pd.Series()
     # getting values for profile to read the file only once
-    col_values = {col: table[col].value_counts(dropna=False) for col in table.columns}
+    col_values = {col: pd.Series() for col in table.columns}
+    analysis["total_lines"] = 0
 
     # only csv files can end up here, can't chunk excel
     chunks = pd.read_csv(
@@ -297,55 +178,41 @@ def test_col_chunks(
         sep=analysis["separator"],
         skiprows=analysis["header_row_idx"],
         compression=analysis.get("compression"),
-        chunksize=CHUNK_SIZE,
+        chunksize=CHUNK_SIZE * CHUNKS_PER_BATCH,
         na_values=na_values,
     )
-    analysis["total_lines"] = CHUNK_SIZE
-    idx = 0
-    # we have read and analysed the first chunk already.
-    # it's too slow to process chunks directly, but we want to keep the first analysis
-    # on a "small" chunk, so partial analyses are done on batches of chunks
-    for batch_number, batch in enumerate(chunked(islice(chunks, 1, None), 10), start=1):
-        idx += len(batch)
+    for idx, batch in enumerate(chunks):
         if verbose:
-            logging.info(f"> Testing batch number {batch_number}")
-        batch = pd.concat(batch, ignore_index=True)
-        # we can't early stop because we need the infos of all chunks for some fields
-        # and some empty-for-now columns may actually not be
+            logging.info(f"> Reading batch number {idx + 1}")
         analysis["total_lines"] += len(batch)
         row_hashes_count = row_hashes_count.add(
             pd.util.hash_pandas_object(batch, index=False).value_counts(),
             fill_value=0,
         )
         for col in batch.columns:
-            col_values[col] = col_values[col].add(
-                batch[col].value_counts(dropna=False),
-                fill_value=0,
-            )
-        for col in list(empty_cols):
-            if not batch[col].dropna().empty:
-                empty_cols.discard(col)
-                remaining_tests_per_col[col] = [
-                    fmt_label
-                    for fmt_label in formats.keys()
-                    if fmt_label not in mandatory_label_skip.get(col, set())
-                ]
-        for col, fmt_labels in remaining_tests_per_col.items():
-            # testing each column with the tests that are still competing
-            # after previous batchs analyses
-            for label in fmt_labels:
-                batch_col_test = test_col_val(
-                    batch[col],
-                    formats[label],
-                    limited_output=limited_output,
-                    zero_if_too_low=False,
-                    skipna=skipna,
-                )
-                return_table.loc[label, col] = (
-                    # updating the score with weighted average
-                    (return_table.loc[label, col] * idx + batch_col_test) / (idx + 1)
-                )
-        remaining_tests_per_col = _build_remaining_tests_per_col(return_table, mandatory_label_skip)
+            col_values[col] = col_values[col].add(count_values(batch[col]), fill_value=0)
+
+    # Formats are scored once, here, on the counts of the whole file rather than chunk by chunk.
+    # Averaging chunk scores gave a short chunk the same weight as a long one, and no format could
+    # ever be ruled out mid-file since the batches left could always bring it back up. With the
+    # totals in hand the score is exact, and a format is dropped as soon as it has failed on more
+    # values than its proportion allows.
+    return_table = score_columns(
+        col_values,
+        formats,
+        skipna=skipna,
+        skipped_labels={
+            # mandatory_label formats are zeroed out at the end if the label doesn't match,
+            # so there's no point running the expensive field tests on those columns
+            col: {
+                fmt_label
+                for fmt_label, fmt in formats.items()
+                if fmt.mandatory_label and fmt.is_valid_label(col) == 0
+            }
+            for col in table.columns
+        },
+        verbose=verbose,
+    )
     analysis["nb_duplicates"] = sum(row_hashes_count > 1)
     analysis["categorical"] = [
         col
@@ -353,7 +220,6 @@ def test_col_chunks(
         if len(values) <= MAX_NUMBER_CATEGORICAL_VALUES
         or (len(values) / sum(values)) <= RATIO_CATEGORICAL_VALUES
     ]
-    _apply_proportion_thresholds(return_table, formats)
     handle_empty_columns(return_table)
     if verbose:
         display_logs_depending_process_time(
@@ -404,7 +270,6 @@ def test_parquet_cols(
     table: pq.ParquetFile,
     formats: dict[str, Format],
     analysis: dict,
-    limited_output: bool,
     skipna: bool = True,
     verbose: bool = False,
 ):
@@ -413,43 +278,22 @@ def test_parquet_cols(
         logging.info("Testing columns to get formats on chunks")
 
     columns = build_known_columns(table)
-    mandatory_label_skip: dict[str, set[str]] = {
-        col: {
-            fmt_label
-            for fmt_label, fmt in formats.items()
-            if fmt.mandatory_label and fmt.is_valid_label(col) == 0
-        }
-        for col in columns.keys()
-    }
-    remaining_tests_per_col = {
-        col: {
-            fmt_label
-            for fmt_label, fmt in formats.items()
-            # keeping formats that have the valid python type
-            if fmt.python_type == pytype
-            # except if the column label doesn't fit
-            and fmt_label not in mandatory_label_skip.get(col, set())
-            # we already know pure types are valid, only formats remain
-            and fmt_label != pytype
-        }
-        for col, pytype in columns.items()
-    }
-    return_table = pd.DataFrame(columns=list(columns.keys()), index=list(formats.keys()))
-    for col, pytype in columns.items():
-        if pytype != "string":
-            # setting types that we know are 100% valid from metadata
-            return_table.loc[pytype, col] = 1
-
     row_hashes_count = pd.Series()
     col_values = {col: pd.Series() for col in columns.keys()}
     # we keep the same chunk size as for csv
     for idx, batch in enumerate(table.iter_batches(CHUNK_SIZE * 10)):
         if verbose:
-            logging.info(f"> Testing batch number {idx + 1}")
-        batch = batch.to_pandas()
+            logging.info(f"> Reading batch number {idx + 1}")
+        # a null in an integer column is enough to have it read as floats, and counted as
+        # "2015.0" instead of "2015", which no format expecting an integer reads: asking for
+        # objects keeps the integers, and casting settles the columns pandas typed on its own
+        batch = batch.to_pandas(integer_object_nulls=True).astype(object)
         str_batch = batch.map(
             # not simply using astype(str) because lists are numpy arrays, cast as str they lose their commas
-            lambda x: str(x.tolist()) if isinstance(x, np.ndarray) else str(x)
+            lambda x: str(x.tolist()) if isinstance(x, np.ndarray) else str(x),
+            # nulls have to stay null: cast as str they would become the value "nan", which every
+            # format is asked about and fails on, sinking the whole column
+            na_action="ignore",
         )
         # we can't early stop because we need the infos of all batches for some fields
         row_hashes_count = row_hashes_count.add(
@@ -457,33 +301,26 @@ def test_parquet_cols(
             fill_value=0,
         )
         for col in batch.columns:
-            col_values[col] = col_values[col].add(
-                str_batch[col].value_counts(dropna=False),
-                fill_value=0,
-            )
-        for col, fmt_labels in remaining_tests_per_col.items():
-            # testing each column with the tests that are still competing
-            # after previous batchs analyses
-            for label in fmt_labels:
-                batch_col_test = test_col_val(
-                    batch[col],
-                    formats[label],
-                    limited_output=limited_output,
-                    skipna=skipna,
-                )
-                return_table.loc[label, col] = (
-                    # if this batch's column tested 0 then test fails overall
-                    0
-                    if batch_col_test == 0
-                    # set the first score
-                    else batch_col_test
-                    if pd.isna(return_table.loc[label, col])
-                    # otherwise updating the score with weighted average
-                    else ((return_table.loc[label, col] * idx + batch_col_test) / (idx + 1))
-                )
-        remaining_tests_per_col = _build_remaining_tests_per_col(
-            return_table, mandatory_label_skip, known_columns=columns
-        )
+            col_values[col] = col_values[col].add(count_values(str_batch[col]), fill_value=0)
+
+    return_table = score_columns(
+        col_values,
+        formats,
+        skipna=skipna,
+        skipped_labels={
+            # the metadata gives the type away, so only the formats of that type can apply, and
+            # mandatory_label formats are zeroed out at the end if the label doesn't match anyway
+            col: {
+                fmt_label
+                for fmt_label, fmt in formats.items()
+                if fmt.python_type != pytype
+                or (fmt.mandatory_label and fmt.is_valid_label(col) == 0)
+            }
+            for col, pytype in columns.items()
+        },
+        known_columns=columns,
+        verbose=verbose,
+    )
     analysis["nb_duplicates"] = sum(row_hashes_count > 1)
     analysis["categorical"] = [
         col for col, values in col_values.items() if len(values) <= MAX_NUMBER_CATEGORICAL_VALUES
