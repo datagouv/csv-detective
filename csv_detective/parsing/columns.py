@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from csv_detective.format import Format
+from csv_detective.format import Format, get_leaf_formats
 from csv_detective.parsing.csv import CHUNK_SIZE
 from csv_detective.utils import display_logs_depending_process_time
 
@@ -70,11 +70,19 @@ def score_columns(
 
     `skipped_labels` lists, per column, the formats that are out of the running whatever the
     values hold, so that the expensive field tests are not run on them.
+
+    Some formats are more specific versions of others (``float`` → ``latitude_wgs`` →
+    ``latitude_wgs_fr_metropole``), linked through their ``parent``. Only the most specific ones
+    are scored up front; a parent then takes its child's score when that score reaches the
+    parent's proportion, and is scored itself otherwise. That saves the float test on a column of
+    latitudes, at the cost of an approximation: the parent may read a few more values than its
+    child.
     """
     if verbose:
         start = time()
         logging.info("Scoring columns against every format")
-    return_table = pd.DataFrame(columns=list(col_values.keys()), index=list(formats.keys()))
+    leaf_labels = list(get_leaf_formats(formats))
+    column_scores: dict[str, dict[str, float]] = {}
     for col, raw_values in col_values.items():
         start_col = time()
         values = _testable_values(raw_values, skipna)
@@ -82,18 +90,33 @@ def score_columns(
         if not total:
             # an empty column fits every format, including the ones we would otherwise skip:
             # handle_empty_columns needs to see them all agree to settle the case
-            return_table[col] = 1.0
+            column_scores[col] = dict.fromkeys(formats, 1.0)
             continue
         skipped = (skipped_labels or {}).get(col, set())
         known_label = (known_columns or {}).get(col)
-        for label, format in formats.items():
+
+        def score(label: str) -> float:
             if label == known_label:
                 # the file's own metadata already tells us this column is of that type
-                return_table.loc[label, col] = 1.0
-            elif label in skipped:
-                return_table.loc[label, col] = 0.0
-            else:
-                return_table.loc[label, col] = score_column(values, total, format)
+                return 1.0
+            if label in skipped:
+                return 0.0
+            return score_column(values, total, formats[label])
+
+        scores = {label: score(label) for label in leaf_labels}
+        # best-matching leaves first, so that a parent shared by several leaves (float) takes the
+        # score of the one that reads the column best
+        for label in sorted(scores, key=scores.__getitem__, reverse=True):
+            child, parent = label, formats[label].parent
+            while parent is not None and parent in formats and parent not in scores:
+                takes_child_score = (
+                    parent != known_label
+                    and parent not in skipped
+                    and scores[child] >= formats[parent].proportion
+                )
+                scores[parent] = scores[child] if takes_child_score else score(parent)
+                child, parent = parent, formats[parent].parent
+        column_scores[col] = scores
         if verbose and time() - start_col > 3:
             display_logs_depending_process_time(
                 f"\t/!\\ Column '{col}' took too long ({round(time() - start_col, 3)}s)",
@@ -103,7 +126,7 @@ def score_columns(
         display_logs_depending_process_time(
             f"Done scoring columns in {round(time() - start, 3)}s", time() - start
         )
-    return return_table
+    return pd.DataFrame(column_scores, index=list(formats), columns=list(col_values), dtype=float)
 
 
 def test_label(columns: list[str], formats: dict[str, Format], verbose: bool = False):
@@ -272,6 +295,7 @@ def test_parquet_cols(
             # format is asked about and fails on, sinking the whole column
             na_action="ignore",
         )
+        # we can't early stop because we need the infos of all batches for some fields
         row_hashes_count = row_hashes_count.add(
             pd.util.hash_pandas_object(str_batch, index=False).value_counts(),
             fill_value=0,
