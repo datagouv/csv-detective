@@ -1,12 +1,13 @@
 import logging
 import re
 from collections.abc import Callable
+from itertools import islice
 from time import time
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-from more_itertools import peekable
+from more_itertools import chunked
 
 from csv_detective.format import Format, get_leaf_formats
 from csv_detective.parsing.csv import CHUNK_SIZE
@@ -48,7 +49,7 @@ def test_col_val(
         if skipna:
             serie = serie.dropna()
         ser_len = len(serie)
-        if ser_len == 0:
+        if serie.count() == 0:
             # being here means the whole column is NaN, so if skipna it's a pass
             return 1.0 if skipna else 0.0
         if not limited_output or format.proportion < 1:
@@ -300,24 +301,12 @@ def test_col_chunks(
         na_values=na_values,
     )
     analysis["total_lines"] = CHUNK_SIZE
-    batch, batch_number = [], 1
-    iterator = peekable(enumerate(chunks))
-    while iterator:
-        idx, chunk = next(iterator)
-        if idx == 0:
-            # we have read and analysed the first chunk already
-            continue
-        if len(batch) < 10:
-            # it's too slow to process chunks directly, but we want to keep the first analysis
-            # on a "small" chunk, so partial analyses are done on batches of chunks
-            batch.append(chunk)
-            # we don't know when the chunks end, and doing one additionnal step
-            # for the final batch is ugly
-            try:
-                iterator.peek()
-                continue
-            except StopIteration:
-                pass
+    idx = 0
+    # we have read and analysed the first chunk already.
+    # it's too slow to process chunks directly, but we want to keep the first analysis
+    # on a "small" chunk, so partial analyses are done on batches of chunks
+    for batch_number, batch in enumerate(chunked(islice(chunks, 1, None), 10), start=1):
+        idx += len(batch)
         if verbose:
             logging.info(f"> Testing batch number {batch_number}")
         batch = pd.concat(batch, ignore_index=True)
@@ -357,7 +346,6 @@ def test_col_chunks(
                     (return_table.loc[label, col] * idx + batch_col_test) / (idx + 1)
                 )
         remaining_tests_per_col = _build_remaining_tests_per_col(return_table, mandatory_label_skip)
-        batch, batch_number = [], batch_number + 1
     analysis["nb_duplicates"] = sum(row_hashes_count > 1)
     analysis["categorical"] = [
         col
@@ -463,6 +451,7 @@ def test_parquet_cols(
             # not simply using astype(str) because lists are numpy arrays, cast as str they lose their commas
             lambda x: str(x.tolist()) if isinstance(x, np.ndarray) else str(x)
         )
+        # we can't early stop because we need the infos of all batches for some fields
         row_hashes_count = row_hashes_count.add(
             pd.util.hash_pandas_object(str_batch, index=False).value_counts(),
             fill_value=0,
@@ -472,9 +461,6 @@ def test_parquet_cols(
                 str_batch[col].value_counts(dropna=False),
                 fill_value=0,
             )
-        if not any(remaining_tests for remaining_tests in remaining_tests_per_col.values()):
-            # no more potential tests to do on any column, early stop
-            break
         for col, fmt_labels in remaining_tests_per_col.items():
             # testing each column with the tests that are still competing
             # after previous batchs analyses
