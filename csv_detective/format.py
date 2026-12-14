@@ -12,9 +12,9 @@ class Format:
         func: Callable[[Any], bool],
         _test_values: dict[bool, list[str]],
         infer: Callable[[Iterable[Any]], str | None] | None = None,
-        labels: dict[str, float] = {},
+        labels: dict[str, float] | None = None,
         proportion: float = 1,
-        tags: list[str] = [],
+        tags: list[str] | None = None,
         mandatory_label: bool = False,
         python_type: str = "string",
         parent: str | None = None,
@@ -43,9 +43,9 @@ class Format:
         self.func: Callable[[Any], bool] = func
         self._test_values: dict[bool, list[str]] = _test_values
         self.infer: Callable[[Iterable[Any]], str | None] | None = infer
-        self.labels: dict[str, float] = labels
+        self.labels: dict[str, float] = labels if labels is not None else {}
         self.proportion: float = self.check_proportion(proportion)
-        self.tags: list[str] = tags
+        self.tags: list[str] = tags if tags is not None else []
         self.mandatory_label: bool = mandatory_label
         self.python_type: str = python_type
         self.parent: str | None = parent

@@ -121,7 +121,8 @@ def _test_column_with_linked_checks(
 
     # Step 2: walk up parent chains, best-matching leaves first (highest
     # match rate). Shared parents (e.g. float) get scored once, not retested.
-    for format_name, _score in reversed(sorted(results.items(), key=lambda item: item[1])):
+    # TODO: for tied scores the walk order depends on insertion order in results, check it's intended
+    for format_name, _score in reversed(sorted(results.items(), key=lambda item: item[1])):  # noqa: C413 keep tie order
         current = format_name
         parent_name = formats[current].parent
         while parent_name is not None and parent_name in formats:
@@ -215,8 +216,10 @@ def test_label(columns: list[str], formats: dict[str, Format], verbose: bool = F
 def _build_remaining_tests_per_col(
     return_table: pd.DataFrame,
     mandatory_label_skip: dict[str, set[str]],
-    known_columns: dict[str, str] = {},
+    known_columns: dict[str, str] | None = None,
 ) -> dict[str, list[str]]:
+    if known_columns is None:
+        known_columns = {}
     # returns a dict with the table's columns as keys and the list of remaining format labels to apply
     return {
         col: [

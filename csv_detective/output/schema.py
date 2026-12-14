@@ -238,8 +238,9 @@ def generate_table_schema(
             },
             {"title": "schema.data.gouv.fr", "path": "https://schema.data.gouv.fr"},
         ],
-        "created": datetime.today().strftime("%Y-%m-%d"),
-        "lastModified": datetime.today().strftime("%Y-%m-%d"),
+        # TODO: local naive date, may differ from the UTC date around midnight
+        "created": datetime.today().strftime("%Y-%m-%d"),  # noqa: DTZ002
+        "lastModified": datetime.today().strftime("%Y-%m-%d"),  # noqa: DTZ002
         "version": new_version,
         "contributors": [
             {

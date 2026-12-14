@@ -218,7 +218,7 @@ def validate(
                     if date_format:
                         # the analysis pinned down how to read this column, so a single parse
                         # settles a value, where the generic test tries every shape it knows
-                        def check(val):
+                        def check(val, date_format=date_format):
                             return parse(val, date_format) is not None
                     else:
                         # analysis generated before the format inference, or by a tolerant
