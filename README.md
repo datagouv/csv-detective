@@ -23,22 +23,40 @@ Say you have a tabular file located at `file_path`. This is how you could use `c
 ```python
 # Import the csv_detective package
 from csv_detective import routine
-import os  # for this example only
 
 # Replace by your file path
-file_path = os.path.join(".", "tests", "code_postaux_v201410.csv")
+file_path = "path/to/your/file.csv"
 
 # Open your file and run csv_detective
 inspection_results = routine(
     file_path,  # or file URL
-    num_rows=-1,  # Value -1 will analyze all lines of your file, you can change with the number of lines you wish to analyze
-    save_results=False,  # Default False. If True, it will save result output into the same directory as the analyzed file, using the same name as your file and .json extension
+    num_rows=-1,  # Default 500. Number of rows to analyze, -1 analyzes all the rows of your file
+    save_results=False,  # Default True. If True, it will save result output into the same directory as the analyzed file, using the same name as your file and .json extension. Can also be the path (ending in .json) where to save it
     output_profile=True,  # Default False. If True, returned dict will contain a property "profile" indicating profile (min, max, mean, tops...) of every column of your csv
     output_schema=True,  # Default False. If True, returned dict will contain a property "schema" containing basic [tableschema](https://specs.frictionlessdata.io/table-schema/) of your file. This can be used to validate structure of other csv which should match same structure.
     tags=[
         "fr"
-    ],  # Default None. If set as a list of strings, only performs checks related to the specified tags (you can see the available tags with FormatsManager().available_tags())
+    ],  # Default None. If set as a list of strings, only performs checks related to the specified tags (you can see the available tags with FormatsManager().available_tags(), from csv_detective.format)
 )
+```
+
+Other optional arguments of `routine`:
+- `encoding` and `sep`: force the encoding and the separator of a csv file (detected if not specified)
+- `sheet_name`: for multi-sheet files (xls, xlsx, ods), the sheet to analyze
+- `limited_output`: see [below](#limited_output---select-the-output-mode-you-want-for-json-report)
+- `output_df`: see [below](#output)
+- `skipna` (default `True`): whether to ignore empty cells in the checks
+- `na_values`: list of strings to consider as empty cells, on top of the pandas defaults
+- `custom_proportions`: the proportion of values that must match a format for the column to be detected as such, either for all formats (a float) or per format (a dict `{format: proportion}`)
+- `cast_json` (default `True`): whether to cast json columns into objects in the profile and the output dataframe
+- `verbose` (default `False`): log the steps of the process
+
+### Command line
+
+The package also comes with a command line client, which prints the analysis as JSON:
+
+```bash
+csv_detective path/to/file.csv  # options: -n/--num_rows, -s/--sep, --save, -v/--verbose
 ```
 
 ## So What Do You Get ?
@@ -52,11 +70,9 @@ The program creates a `python` dictionary with the following information :
     "encoding": "windows-1252",  # Encoding detected
     "separator": ";",  # Detected CSV separator
     "header_row_idx": 0,  # Index of the header (aka how many lines to skip to get it)
-    "headers": [  # Header row
-        "code commune INSEE",
-        "nom de la commune",
-        "code postal",
-        "libellé d'acheminement",
+    "header": [  # Header row
+        "Code commune",
+        "Date de création",
     ],
     "total_lines": 42,  # Number of rows (excluding header)
     "nb_duplicates": 0,  # Number of exact duplicates in rows
@@ -64,45 +80,38 @@ The program creates a `python` dictionary with the following information :
     "trailing_columns": 0,  # Number of trailing columns
     "categorical": [
         "Code commune"
-    ],  # Columns that contain less than 25 different values (arbitrary threshold)
-    "columns": {  # Property that conciliate detection from labels and content of a column
-        "Code commune": {"python_type": "string", "format": "code_commune", "score": 1.0},
+    ],  # Columns that contain at most 25 different values, or whose ratio of distinct values is at most 5% (arbitrary thresholds)
+    "unique_values": {  # The distinct values of each categorical column
+        "Code commune": ["01001", "01002", "..."],
+    },
+    "columns": {  # Property that reconciles detection from labels and content of a column
+        "Code commune": {"python_type": "string", "format": "code_commune", "score": 1.25},
         "Date de création": {
             "python_type": "date",
             "format": "date",
             "score": 1.0,
-            # How to read every value of that column: a column that no single format reads
-            # is not detected as a date at all. Present on every `date` / `datetime_naive` /
-            # `datetime_aware` column the inference ran on, and absent everywhere else, so a
-            # consumer always needs a path without it: parquet columns come typed from the
-            # file itself, `datetime_rfc822` has a single shape, a custom proportion
-            # deliberately makes the format tolerant, and an analysis produced before this
-            # key existed is replayed as is.
-            # A format without the "csvd:" prefix can be handed to datetime.strptime as it is,
-            # and reads the same there as through csv-detective. A prefixed one cannot, and has
-            # to go through `csv_detective.formats.date.parse`: text months (strptime only knows
-            # the abbreviated ones of the process locale, we know the full and abbreviated ones
-            # of several languages), optional parts written "[.%f]" for a column whose source
-            # only prints fractional seconds when they are non-zero, and named time zones, which
-            # strptime reads then drops, leaving a naive datetime where we return an aware one.
-            "date_format": "%d/%m/%Y",
+            "date_format": "%d/%m/%Y",  # see "Date formats" below
         },
     },
-    "columns_labels": {  # Property that return detection from header columns
+    "columns_labels": {  # Property that returns detection from header columns
         "Code commune": {"python_type": "string", "format": "code_commune", "score": 0.5},
     },
-    "columns_fields": {  # Property that return detection from content columns
-        "Code commune": {"python_type": "string", "format": "code_commune", "score": 1.25},
+    "columns_fields": {  # Property that returns detection from content columns
+        "Code commune": {"python_type": "string", "format": "code_commune", "score": 1.0},
     },
-    "profile": {
+    "formats": {  # Columns grouped by detected format
+        "code_commune": ["Code commune"],
+        "date": ["Date de création"],
+    },
+    "profile": {  # Profile of every column if `output_profile` was set to `True`
         "column_name": {
             "min": 1,  # only int and float
             "max": 12,  # only int and float
             "mean": 5,  # only int and float
             "std": 5,  # only int and float
-            "tops": [  # 10 most frequent values in the column
-                "xxx",
-                "yyy",
+            "tops": [  # 10 most frequent values in the column, with their number of occurrences
+                {"count": 12, "value": "xxx"},
+                {"count": 7, "value": "yyy"},
                 "...",
             ],
             "nb_distinct": 67,  # number of distinct values
@@ -171,6 +180,25 @@ cast_df = pd.concat(df_chunks, ignore_index=True)
 # if "col1" has been detected as a float, then cast_df["col1"] contains floats
 ```
 
+### Date formats
+
+Every `date`, `datetime_naive` and `datetime_aware` column the inference ran on has a `date_format` key, telling how to read every value of that column: a column that no single format reads is not detected as a date at all.
+
+The key is absent everywhere else, so a consumer always needs a path without it: parquet columns come typed from the file itself, `datetime_rfc822` has a single shape, a custom proportion deliberately makes the format tolerant, and an analysis produced before this key existed is replayed as is.
+
+A format without the `csvd:` prefix can be handed to `datetime.strptime` as it is, and reads the same there as through csv-detective. A prefixed one cannot, and has to go through `csv_detective.formats.date.parse`:
+- text months: `strptime` only knows the abbreviated ones of the process locale, csv-detective knows the full and abbreviated ones of several languages
+- optional parts written `[.%f]`, for a column whose source only prints fractional seconds when they are non-zero
+- named time zones, which `strptime` reads then drops, leaving a naive datetime where csv-detective returns an aware one
+
+### `limited_output` - Select the output mode you want for json report
+
+This option allows you to select the output mode you want to pass. To do so, you have to pass a `limited_output` argument to the `routine` function. This variable has two possible values:
+
+- `limited_output` defaults to `True` which means report will contain only detected column formats based on a pre-selected threshold proportion in data. Report result is the standard output (an example can be found above in 'Output' section).
+Only the format with highest score is present in the output.
+- `limited_output=False` means report will contain a full list of all column format possibilities for each input data columns with a value associated which match to the proportion of found column type in data. With this report, user can adjust its rules of detection based on a specific threshold and has a better vision of quality detection for each columns. Results could also be easily transformed into a dataframe (columns types in column / column names in rows) for analysis and test.
+
 ### What Formats Can Be Detected
 
 Includes :
@@ -195,6 +223,17 @@ is_valid, *_ = validate(
 )
 ```
 
+`validate_then_detect` goes one step further: it returns the previous analysis if the file still conforms to it, and runs a full analysis otherwise. It accepts the same optional arguments as `routine`:
+```python
+from csv_detective import validate_then_detect
+
+analysis = validate_then_detect(
+    file_path,
+    previous_analysis,
+    save_results=False,
+)
+```
+
 ### Format detection and scoring
 For each column, 3 scores are computed for each format, the higher the score, the more likely the format:
 - the field score based on the values contained in the column (0.0 to 1.0).
@@ -204,13 +243,18 @@ For each column, 3 scores are computed for each format, the higher the score, th
 The overall score computation aims to give more weight to the column contents while
 still leveraging the column header.
 
-#### `limited_output` - Select the output mode you want for json report
+## Contributing
 
-This option allows you to select the output mode you want to pass. To do so, you have to pass a `limited_output` argument to the `routine` function. This variable has two possible values:
+The project is managed with [uv](https://docs.astral.sh/uv/). To set up a development environment:
 
-- `limited_output` defaults to `True` which means report will contain only detected column formats based on a pre-selected threshold proportion in data. Report result is the standard output (an example can be found above in 'Output' section).
-Only the format with highest score is present in the output.
-- `limited_output=False` means report will contain a full list of all column format possibilities for each input data columns with a value associated which match to the proportion of found column type in data. With this report, user can adjust its rules of detection based on a specific threshold and has a better vision of quality detection for each columns. Results could also be easily transformed into a dataframe (columns types in column / column names in rows) for analysis and test.
+```bash
+git clone https://github.com/datagouv/csv-detective.git
+cd csv-detective
+uv sync
+uv run pytest tests/ -m "not slow"
+```
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for linting, tests and benchmarks.
 
 ## Improvement suggestions
 
@@ -228,6 +272,6 @@ Related ideas:
 
 Organisations such as [data.gouv.fr](http://data.gouv.fr) aggregate huge amounts of un-normalised data. Performing cross-examination across datasets can be difficult. This tool helps enrich the datasets metadata and facilitate linking them together.
 
-[`udata-hydra`](https://github.com/etalab/udata-hydra) is a crawler that checks, analyzes (using `csv-detective`) and APIfies all tabular files from [data.gouv.fr](http://data.gouv.fr).
+[`hydra`](https://github.com/datagouv/hydra) is a crawler that checks, analyzes (using `csv-detective`) and APIfies all tabular files from [data.gouv.fr](http://data.gouv.fr).
 
 An early version of this analysis of all resources on data.gouv.fr can be found [here](https://github.com/Leobouloc/data.gouv-exploration).
