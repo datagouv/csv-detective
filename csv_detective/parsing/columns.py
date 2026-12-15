@@ -1,8 +1,8 @@
 import logging
 import re
+from collections.abc import Callable
 from itertools import islice
 from time import time
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -121,7 +121,8 @@ def _test_column_with_linked_checks(
 
     # Step 2: walk up parent chains, best-matching leaves first (highest
     # match rate). Shared parents (e.g. float) get scored once, not retested.
-    for format_name, _score in reversed(sorted(results.items(), key=lambda item: item[1])):
+    # TODO: for tied scores the walk order depends on insertion order in results, check it's intended
+    for format_name, _score in reversed(sorted(results.items(), key=lambda item: item[1])):  # noqa: C413 keep tie order
         current = format_name
         parent_name = formats[current].parent
         while parent_name is not None and parent_name in formats:
@@ -215,8 +216,10 @@ def test_label(columns: list[str], formats: dict[str, Format], verbose: bool = F
 def _build_remaining_tests_per_col(
     return_table: pd.DataFrame,
     mandatory_label_skip: dict[str, set[str]],
-    known_columns: dict[str, str] = {},
+    known_columns: dict[str, str] | None = None,
 ) -> dict[str, list[str]]:
+    if known_columns is None:
+        known_columns = {}
     # returns a dict with the table's columns as keys and the list of remaining format labels to apply
     return {
         col: [
@@ -327,7 +330,7 @@ def test_col_chunks(
                 empty_cols.discard(col)
                 remaining_tests_per_col[col] = [
                     fmt_label
-                    for fmt_label in formats.keys()
+                    for fmt_label in formats
                     if fmt_label not in mandatory_label_skip.get(col, set())
                 ]
         for col, fmt_labels in remaining_tests_per_col.items():
@@ -419,7 +422,7 @@ def test_parquet_cols(
             for fmt_label, fmt in formats.items()
             if fmt.mandatory_label and fmt.is_valid_label(col) == 0
         }
-        for col in columns.keys()
+        for col in columns
     }
     remaining_tests_per_col = {
         col: {
@@ -441,7 +444,7 @@ def test_parquet_cols(
             return_table.loc[pytype, col] = 1
 
     row_hashes_count = pd.Series()
-    col_values = {col: pd.Series() for col in columns.keys()}
+    col_values = {col: pd.Series() for col in columns}
     # we keep the same chunk size as for csv
     for idx, batch in enumerate(table.iter_batches(CHUNK_SIZE * 10)):
         if verbose:
