@@ -1,5 +1,7 @@
 # CSV Detective
 
+[![CI](https://github.com/datagouv/csv-detective/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/datagouv/csv-detective/actions/workflows/ci.yml)
+
 This is a package to **automatically detect column content in tabular files**. The script reads either the whole file or the first few rows and performs various checks (regex, casting, comparison with official lists...) to see for each column if it matches with various content types.
 
 Currently supported file types: csv(.gz), xls, xlsx, ods, parquet.
