@@ -283,6 +283,17 @@ def build_known_columns(table: pq.ParquetFile):
     return columns
 
 
+def _stringify_parquet_value(value) -> str:
+    if isinstance(value, np.ndarray):
+        # not simply str(): lists are numpy arrays, which lose their commas when cast as str
+        return str(value.tolist())
+    if isinstance(value, float):
+        # str() writes small and large floats in scientific notation ("1e-05"), which the float
+        # format and its children (latitudes, longitudes) don't read
+        return np.format_float_positional(value, trim="0")
+    return str(value)
+
+
 def test_parquet_cols(
     table: pq.ParquetFile,
     formats: dict[str, Format],
@@ -306,8 +317,7 @@ def test_parquet_cols(
         # objects keeps the integers, and casting settles the columns pandas typed on its own
         batch = batch.to_pandas(integer_object_nulls=True).astype(object)
         str_batch = batch.map(
-            # not simply using astype(str) because lists are numpy arrays, cast as str they lose their commas
-            lambda x: str(x.tolist()) if isinstance(x, np.ndarray) else str(x),
+            _stringify_parquet_value,
             # nulls have to stay null: cast as str they would become the value "nan", which every
             # format is asked about and fails on, sinking the whole column
             na_action="ignore",

@@ -168,6 +168,14 @@ def test_parquet_nulls_are_not_values_to_test(tmp_path):
     assert analysis["columns"]["annee"]["format"] == "year"
 
 
+def test_parquet_floats_are_read_whatever_their_magnitude(tmp_path):
+    # a longitude a stone's throw from Greenwich is still a longitude
+    file_path = tmp_path / "points.parquet"
+    pd.DataFrame({"latitude": [48.85, 1e-05, 45.1, 43.6]}).to_parquet(file_path)
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["latitude"]["format"] == "latitude_wgs"
+
+
 def test_parquet_profile_counts_nulls_as_missing_values(tmp_path):
     file_path = tmp_path / "with_nulls.parquet"
     pd.DataFrame(
