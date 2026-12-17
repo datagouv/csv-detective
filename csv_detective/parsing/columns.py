@@ -47,14 +47,15 @@ def score_column(values: pd.Series, total: float, format: Format) -> float:
     that is what lets us give up as soon as the failures put the threshold out of reach, instead
     of reading every value of every column for every format.
     """
-    max_failures = (1 - format.proportion) * total
     failing = 0
     for value, count in values.items():
         if not format.func(value):
             failing += count
-            if failing > max_failures:
+            # compared as a share and not against a failure budget: `(1 - 0.9) * 10` is a hair
+            # under 1 in floating point, which would rule out a column reading exactly 90%
+            if (total - failing) / total < format.proportion:
                 return 0.0
-    return 1 - failing / total
+    return (total - failing) / total
 
 
 def _score_formats(

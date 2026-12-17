@@ -118,6 +118,24 @@ def test_a_tolerant_format_spends_its_whole_budget_before_giving_up(tmp_path):
     assert sorted(tested) == ["01/01/2024", "not a date"]
 
 
+@pytest.mark.parametrize(
+    "valid, invalid, expected_format",
+    (
+        # 9 out of 10 is the 90% email asks for, not a hair under it
+        ([f"user{i}@example.com" for i in range(9)], ["not an email"], "email"),
+        # 4 out of 5 is the 80% commune asks for
+        (["PARIS"] * 4, ["MONCEAU-LES-MINES"], "commune"),
+    ),
+)
+def test_a_format_reading_exactly_its_proportion_fits_the_column(
+    tmp_path, valid, invalid, expected_format
+):
+    file_path = tmp_path / "values.csv"
+    file_path.write_text("valeur\n" + "".join(f"{value}\n" for value in valid + invalid))
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["valeur"]["format"] == expected_format
+
+
 def test_total_lines_counts_the_file_not_the_analysed_sample(tmp_path):
     # with num_rows > 0 the analysed table is a sample of the first chunk, so counting from it
     # would report the sample size in place of the rows it stands for
