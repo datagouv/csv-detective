@@ -57,6 +57,39 @@ def score_column(values: pd.Series, total: float, format: Format) -> float:
     return 1 - failing / total
 
 
+def _score_formats(
+    values: pd.Series,
+    total: float,
+    formats: dict[str, Format],
+    leaf_labels: list[str],
+    *,
+    skipped: set[str],
+    known_label: str | None,
+) -> dict[str, float]:
+    def score(label: str) -> float:
+        if label == known_label:
+            # the file's own metadata already tells us this column is of that type
+            return 1.0
+        if label in skipped:
+            return 0.0
+        return score_column(values, total, formats[label])
+
+    scores = {label: score(label) for label in leaf_labels}
+    # best-matching leaves first, so that a parent shared by several leaves (float) takes the
+    # score of the one that reads the column best
+    for label in sorted(scores, key=scores.__getitem__, reverse=True):
+        child, parent = label, formats[label].parent
+        while parent is not None and parent in formats and parent not in scores:
+            takes_child_score = (
+                parent != known_label
+                and parent not in skipped
+                and scores[child] >= formats[parent].proportion
+            )
+            scores[parent] = scores[child] if takes_child_score else score(parent)
+            child, parent = parent, formats[parent].parent
+    return scores
+
+
 def score_columns(
     col_values: dict[str, pd.Series],
     formats: dict[str, Format],
@@ -92,31 +125,14 @@ def score_columns(
             # handle_empty_columns needs to see them all agree to settle the case
             column_scores[col] = dict.fromkeys(formats, 1.0)
             continue
-        skipped = (skipped_labels or {}).get(col, set())
-        known_label = (known_columns or {}).get(col)
-
-        def score(label: str) -> float:
-            if label == known_label:
-                # the file's own metadata already tells us this column is of that type
-                return 1.0
-            if label in skipped:
-                return 0.0
-            return score_column(values, total, formats[label])
-
-        scores = {label: score(label) for label in leaf_labels}
-        # best-matching leaves first, so that a parent shared by several leaves (float) takes the
-        # score of the one that reads the column best
-        for label in sorted(scores, key=scores.__getitem__, reverse=True):
-            child, parent = label, formats[label].parent
-            while parent is not None and parent in formats and parent not in scores:
-                takes_child_score = (
-                    parent != known_label
-                    and parent not in skipped
-                    and scores[child] >= formats[parent].proportion
-                )
-                scores[parent] = scores[child] if takes_child_score else score(parent)
-                child, parent = parent, formats[parent].parent
-        column_scores[col] = scores
+        column_scores[col] = _score_formats(
+            values,
+            total,
+            formats,
+            leaf_labels,
+            skipped=(skipped_labels or {}).get(col, set()),
+            known_label=(known_columns or {}).get(col),
+        )
         if verbose and time() - start_col > 3:
             display_logs_depending_process_time(
                 f"\t/!\\ Column '{col}' took too long ({round(time() - start_col, 3)}s)",
@@ -279,7 +295,7 @@ def test_parquet_cols(
 
     columns = build_known_columns(table)
     row_hashes_count = pd.Series()
-    col_values = {col: pd.Series() for col in columns.keys()}
+    col_values = {col: pd.Series() for col in columns}
     # we keep the same chunk size as for csv
     for idx, batch in enumerate(table.iter_batches(CHUNK_SIZE * 10)):
         if verbose:

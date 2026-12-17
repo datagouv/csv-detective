@@ -82,7 +82,7 @@ def load_file(
             r.raise_for_status()
             binary_context = BytesIO(r.content)
         else:
-            binary_context = open(file_path, "rb")
+            binary_context = open(file_path, "rb")  # noqa: SIM115 closed by the with below
         with binary_context as binary_file:
             # handling compression
             if engine in COMPRESSION_ENGINES:
@@ -95,7 +95,7 @@ def load_file(
             if is_url(file_path) or engine in COMPRESSION_ENGINES:
                 text_context = _decode_binary(binary_file, encoding)
             else:
-                text_context = open(file_path, "r", encoding=encoding)
+                text_context = open(file_path, "r", encoding=encoding)  # noqa: SIM115 closed by the with below
             with text_context as str_file:
                 if sep is None:
                     sep = detect_separator(str_file, verbose=verbose)

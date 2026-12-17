@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.1 (2026-12-15)
+
+- chore: lint and format code ([#276](https://github.com/datagouv/csv-detective/pull/276))
+- ci: smaller docker images ([#283](https://github.com/datagouv/csv-detective/pull/283))
+- ci: update CI images ([#278](https://github.com/datagouv/csv-detective/pull/278))
+- fix: accept top-level domains longer than 6 letters in url detection ([#285](https://github.com/datagouv/csv-detective/pull/285))
+- fix: don't crash on an empty column with skipna=False ([#282](https://github.com/datagouv/csv-detective/pull/282))
+- fix: read every batch of a parquet file for its profile, instead of stopping once the formats are settled ([#288](https://github.com/datagouv/csv-detective/pull/288))
+- fix: stop dropping the chunk that follows a full batch in chunks analysis ([#279](https://github.com/datagouv/csv-detective/pull/279))
+
+
 ## 0.13.0 (2026-10-20)
 
 - chore: upgrade dependencies ([#275](https://github.com/datagouv/csv-detective/pull/275))
