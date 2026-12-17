@@ -2,7 +2,6 @@ import logging
 import zipfile
 from collections import defaultdict
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import xlrd
@@ -15,7 +14,11 @@ from csv_detective.parsing.columns import (
     RATIO_CATEGORICAL_VALUES,
     build_known_columns,
 )
-from csv_detective.parsing.parquet import load_as_parquetfile
+from csv_detective.parsing.parquet import (
+    load_as_parquetfile,
+    parquet_batch_values,
+    stringify_parquet_values,
+)
 
 # VALIDATION_CHUNK_SIZE is bigger than (analysis) CHUNK_SIZE because
 # it's faster to validate so we can afford to load more rows
@@ -106,7 +109,8 @@ def validate(
         elif previous_analysis.get("engine") == "parquet":
             pf = load_as_parquetfile(file_path)
             chunks = iter(
-                batch.to_pandas() for batch in pf.iter_batches(batch_size=VALIDATION_CHUNK_SIZE)
+                parquet_batch_values(batch)
+                for batch in pf.iter_batches(batch_size=VALIDATION_CHUNK_SIZE)
             )
             known_columns = build_known_columns(pf)
             for col_name in known_columns:
@@ -185,10 +189,7 @@ def validate(
                     return False, None, None
             analysis["total_lines"] += len(chunk)
             str_chunk = (
-                chunk.map(
-                    # not simply using astype(str) because lists are numpy arrays, cast as str they lose their commas
-                    lambda x: str(x.tolist()) if isinstance(x, np.ndarray) else str(x)
-                )
+                stringify_parquet_values(chunk)
                 if previous_analysis.get("engine") == "parquet"
                 else chunk
             )

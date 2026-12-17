@@ -2,12 +2,12 @@ import logging
 import re
 from time import time
 
-import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
 from csv_detective.format import Format, get_leaf_formats
 from csv_detective.parsing.csv import CHUNK_SIZE
+from csv_detective.parsing.parquet import parquet_batch_values, stringify_parquet_values
 from csv_detective.utils import display_logs_depending_process_time
 
 # above this threshold, a column is not considered categorical
@@ -283,17 +283,6 @@ def build_known_columns(table: pq.ParquetFile):
     return columns
 
 
-def _stringify_parquet_value(value) -> str:
-    if isinstance(value, np.ndarray):
-        # not simply str(): lists are numpy arrays, which lose their commas when cast as str
-        return str(value.tolist())
-    if isinstance(value, float):
-        # str() writes small and large floats in scientific notation ("1e-05"), which the float
-        # format and its children (latitudes, longitudes) don't read
-        return np.format_float_positional(value, trim="0")
-    return str(value)
-
-
 def test_parquet_cols(
     table: pq.ParquetFile,
     formats: dict[str, Format],
@@ -312,22 +301,13 @@ def test_parquet_cols(
     for idx, batch in enumerate(table.iter_batches(CHUNK_SIZE * 10)):
         if verbose:
             logging.info(f"> Reading batch number {idx + 1}")
-        # a null in an integer column is enough to have it read as floats, and counted as
-        # "2015.0" instead of "2015", which no format expecting an integer reads: asking for
-        # objects keeps the integers, and casting settles the columns pandas typed on its own
-        batch = batch.to_pandas(integer_object_nulls=True).astype(object)
-        str_batch = batch.map(
-            _stringify_parquet_value,
-            # nulls have to stay null: cast as str they would become the value "nan", which every
-            # format is asked about and fails on, sinking the whole column
-            na_action="ignore",
-        )
+        str_batch = stringify_parquet_values(parquet_batch_values(batch))
         # we can't early stop because we need the infos of all batches for some fields
         row_hashes_count = row_hashes_count.add(
             pd.util.hash_pandas_object(str_batch, index=False).value_counts(),
             fill_value=0,
         )
-        for col in batch.columns:
+        for col in str_batch.columns:
             # the profile reads each column's values under its name, and adding the counts of a
             # column that kept NaT among its strings (object dtype) drops the name of the index
             col_values[col] = (
