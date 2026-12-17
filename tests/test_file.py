@@ -168,6 +168,22 @@ def test_parquet_nulls_are_not_values_to_test(tmp_path):
     assert analysis["columns"]["annee"]["format"] == "year"
 
 
+def test_parquet_profile_counts_nulls_as_missing_values(tmp_path):
+    file_path = tmp_path / "with_nulls.parquet"
+    pd.DataFrame(
+        {
+            "annee": pd.array([2015, None, 2016], dtype="Int64"),
+            "horodatage": pd.to_datetime(["2020-01-01 10:00", None, "2021-05-03 08:00"]),
+        }
+    ).to_parquet(file_path)
+    analysis = routine(
+        file_path=str(file_path), num_rows=-1, output_profile=True, save_results=False
+    )
+    for col in ["annee", "horodatage"]:
+        assert analysis["profile"][col]["nb_missing_values"] == 1
+        assert all(top["value"] not in ("nan", "NaT") for top in analysis["profile"][col]["tops"])
+
+
 def test_profile_output_on_file():
     output = routine(
         file_path="tests/data/a_test_file.csv",

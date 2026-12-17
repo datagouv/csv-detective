@@ -318,7 +318,11 @@ def test_parquet_cols(
             fill_value=0,
         )
         for col in batch.columns:
-            col_values[col] = col_values[col].add(count_values(str_batch[col]), fill_value=0)
+            # the profile reads each column's values under its name, and adding the counts of a
+            # column that kept NaT among its strings (object dtype) drops the name of the index
+            col_values[col] = (
+                col_values[col].add(count_values(str_batch[col]), fill_value=0).rename_axis(col)
+            )
 
     return_table = score_columns(
         col_values,
