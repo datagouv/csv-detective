@@ -3,7 +3,11 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from csv_detective.format import Format, FormatsManager, get_leaf_formats
-from csv_detective.parsing.columns import test_col as col_test
+from csv_detective.parsing.columns import count_values, score_columns
+
+
+def col_test(table: pd.DataFrame, formats: dict[str, Format]) -> pd.DataFrame:
+    return score_columns({col: count_values(table[col]) for col in table.columns}, formats)
 
 
 def _make_format(name: str, *, parent: str | None = None) -> Format:
@@ -57,17 +61,17 @@ def test_parent_score_propagated_when_child_matches():
     table = pd.DataFrame({"col": ["45.0"] * 10})
 
     with patch(
-        "csv_detective.parsing.columns.test_col_val",
-        side_effect=lambda serie, fmt, **kwargs: (
+        "csv_detective.parsing.columns.score_column",
+        side_effect=lambda values, total, fmt: (
             1.0 if fmt.name == "latitude_wgs_fr_metropole" else 0.0
         ),
-    ) as mock_test_col_val:
-        result = col_test(table, formats, limited_output=True)
+    ) as mock_score_column:
+        result = col_test(table, formats)
 
     assert result.loc["latitude_wgs_fr_metropole", "col"] == 1.0
     assert result.loc["latitude_wgs", "col"] == 1.0
     assert result.loc["float", "col"] == 1.0
-    tested_formats = {call.args[1].name for call in mock_test_col_val.call_args_list}
+    tested_formats = {call.args[2].name for call in mock_score_column.call_args_list}
     assert tested_formats == {"latitude_wgs_fr_metropole"}
 
 
@@ -95,7 +99,7 @@ def test_parent_tested_when_child_scores_zero():
         ),
     }
     table = pd.DataFrame({"col": ["1.0"] * 10})
-    result = col_test(table, formats, limited_output=True)
+    result = col_test(table, formats)
 
     assert result.loc["latitude_wgs_fr_metropole", "col"] == 0.0
     assert result.loc["latitude_wgs", "col"] == 0.0
@@ -105,7 +109,7 @@ def test_parent_tested_when_child_scores_zero():
 def test_output_dataframe_includes_all_formats():
     fmtm = FormatsManager()
     table = pd.DataFrame({"a": ["1"], "b": ["test@example.com"]})
-    result = col_test(table, fmtm.formats, limited_output=True)
+    result = col_test(table, fmtm.formats)
 
     assert set(result.index) == set(fmtm.formats)
     assert list(result.columns) == ["a", "b"]
@@ -133,14 +137,14 @@ def test_parent_retested_when_child_score_below_parent_proportion():
     table = pd.DataFrame({"col": ["45.0"] * 10})
 
     with patch(
-        "csv_detective.parsing.columns.test_col_val",
-        side_effect=lambda serie, fmt, **kwargs: 0.85 if fmt.name == "latitude_wgs" else 1.0,
-    ) as mock_test_col_val:
-        result = col_test(table, formats, limited_output=True)
+        "csv_detective.parsing.columns.score_column",
+        side_effect=lambda values, total, fmt: 0.85 if fmt.name == "latitude_wgs" else 1.0,
+    ) as mock_score_column:
+        result = col_test(table, formats)
 
     assert result.loc["latitude_wgs", "col"] == 0.85
     assert result.loc["float", "col"] == 1.0
-    tested_formats = {call.args[1].name for call in mock_test_col_val.call_args_list}
+    tested_formats = {call.args[2].name for call in mock_score_column.call_args_list}
     assert tested_formats == {"latitude_wgs", "float"}
 
 

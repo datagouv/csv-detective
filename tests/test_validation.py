@@ -317,6 +317,25 @@ def test_parquet_file_validation():
     assert is_valid
 
 
+def test_parquet_validation_profiles_nulls_like_the_detection(tmp_path):
+    file_path = tmp_path / "with_nulls.parquet"
+    pd.DataFrame(
+        {
+            "annee": pd.array([2015, None, 2016], dtype="Int64"),
+            "latitude": [43.2872, None, -22.61],
+        }
+    ).to_parquet(file_path)
+    detected = routine(
+        file_path=str(file_path), num_rows=-1, output_profile=True, save_results=False
+    )
+    # a failed validation would detect again, and compare the detection with itself
+    assert validate(str(file_path), detected)[0]
+    validated = validate_then_detect(
+        str(file_path), detected, num_rows=-1, output_profile=True, save_results=False
+    )
+    assert validated["profile"] == detected["profile"]
+
+
 @pytest.mark.parametrize("nb_rows", (CHUNK_SIZE // 10, CHUNK_SIZE + 1))
 def test_validation_with_custom_na(nb_rows):
     new_na = "Non spécifié"

@@ -8,6 +8,7 @@ import pytest
 import responses
 
 from csv_detective import routine
+from csv_detective.formats import date as date_format
 from csv_detective.output.profile import create_profile
 from csv_detective.parsing.csv import CHUNK_SIZE
 from csv_detective.utils import sanitize_for_json
@@ -61,6 +62,149 @@ def test_columns_output_on_file(chunk_size):
         assert output["columns"]["STRUCTURED_INFO"]["format"] == "json"
         assert output["columns"]["GEO_INFO"]["python_type"] == "json"
         assert output["columns"]["GEO_INFO"]["format"] == "geojson"
+
+
+def _chunked_file(tmp_path, values):
+    file_path = tmp_path / "dates.csv"
+    file_path.write_text("date\n" + "".join(f"{value}\n" for value in values))
+    return file_path
+
+
+def _run_counting_date_tests(file_path, **kwargs):
+    """Runs an analysis in chunks of 10 rows, recording every value the date format was asked
+    about."""
+    tested = []
+    real_is = date_format._is
+
+    def counting_is(val):
+        tested.append(val)
+        return real_is(val)
+
+    with (
+        patch("csv_detective.parsing.csv.CHUNK_SIZE", 10),
+        patch("csv_detective.parsing.columns.CHUNK_SIZE", 10),
+        patch.object(date_format, "_is", counting_is),
+    ):
+        analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False, **kwargs)
+    return analysis, tested
+
+
+def test_a_value_is_only_ever_tested_once_per_format(tmp_path):
+    # scoring happens once on the counts of the whole file, so a value repeated across chunks
+    # costs one test, not one per chunk it appears in
+    values = ["01/01/2024"] * 100 + ["02/02/2024"] * 110
+    analysis, tested = _run_counting_date_tests(_chunked_file(tmp_path, values))
+    assert analysis["columns"]["date"]["format"] == "date"
+    assert sorted(tested) == ["01/01/2024", "02/02/2024"]
+
+
+def test_a_format_gives_up_once_it_has_failed_beyond_its_tolerance(tmp_path):
+    # date reads every value or none, so its budget is zero failures: the first value it cannot
+    # read settles the column, and the ones behind it are never looked at
+    values = ["not a date"] * 200 + ["01/01/2024"] * 10
+    _, tested = _run_counting_date_tests(_chunked_file(tmp_path, values))
+    assert tested == ["not a date"], "the format kept reading values after busting its budget"
+
+
+def test_a_tolerant_format_spends_its_whole_budget_before_giving_up(tmp_path):
+    # with half the values allowed to fail, one invalid value is not enough to rule the format
+    # out, so the valid ones behind it still have to be read
+    values = ["not a date"] * 100 + ["01/01/2024"] * 110
+    analysis, tested = _run_counting_date_tests(
+        _chunked_file(tmp_path, values),
+        custom_proportions={"date": 0.5},
+    )
+    # the first chunk holds nothing but invalid values, yet the format is still the file's
+    assert analysis["columns"]["date"]["format"] == "date"
+    assert sorted(tested) == ["01/01/2024", "not a date"]
+
+
+@pytest.mark.parametrize(
+    "valid, invalid, expected_format",
+    (
+        # 9 out of 10 is the 90% email asks for, not a hair under it
+        ([f"user{i}@example.com" for i in range(9)], ["not an email"], "email"),
+        # 4 out of 5 is the 80% commune asks for
+        (["PARIS"] * 4, ["MONCEAU-LES-MINES"], "commune"),
+    ),
+)
+def test_a_format_reading_exactly_its_proportion_fits_the_column(
+    tmp_path, valid, invalid, expected_format
+):
+    file_path = tmp_path / "values.csv"
+    file_path.write_text("valeur\n" + "".join(f"{value}\n" for value in valid + invalid))
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["valeur"]["format"] == expected_format
+
+
+def test_total_lines_counts_the_file_not_the_analysed_sample(tmp_path):
+    # with num_rows > 0 the analysed table is a sample of the first chunk, so counting from it
+    # would report the sample size in place of the rows it stands for
+    values = [f"{day:02d}/01/2024" for day in range(1, 26)]
+    with (
+        patch("csv_detective.parsing.csv.CHUNK_SIZE", 10),
+        patch("csv_detective.parsing.columns.CHUNK_SIZE", 10),
+    ):
+        analysis = routine(
+            file_path=str(_chunked_file(tmp_path, values)),
+            num_rows=5,
+            output_profile=False,
+            save_results=False,
+        )
+    assert analysis["total_lines"] == len(values)
+
+
+def test_parquet_nulls_are_not_values_to_test(tmp_path):
+    # a null is not a value the format has to read: stringified it would become "nan", which no
+    # format reads, and a single one of them would rule every format out of the column
+    file_path = tmp_path / "with_nulls.parquet"
+    pd.DataFrame(
+        {
+            "latitude": [43.2872, None, -22.61],
+            "annee": pd.array([2015, None, 2016], dtype="Int64"),
+        }
+    ).to_parquet(file_path)
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["latitude"]["format"] == "latitude_wgs"
+    assert analysis["columns"]["annee"]["format"] == "year"
+
+
+def test_a_parquet_column_of_nulls_keeps_the_type_of_its_metadata(tmp_path):
+    file_path = tmp_path / "nulls.parquet"
+    pd.DataFrame(
+        {
+            "vide": pd.array([None, None, None], dtype="Int64"),
+            "annee": pd.array([2015, 2016, 2017], dtype="Int64"),
+        }
+    ).to_parquet(file_path)
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["vide"]["python_type"] == "int"
+    # and the analysis still validates the file it was made from
+    assert validate(str(file_path), analysis)[0]
+
+
+def test_parquet_floats_are_read_whatever_their_magnitude(tmp_path):
+    # a latitude a stone's throw from the equator is still a latitude
+    file_path = tmp_path / "points.parquet"
+    pd.DataFrame({"latitude": [48.85, 1e-05, 45.1, 43.6]}).to_parquet(file_path)
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["latitude"]["format"] == "latitude_wgs"
+
+
+def test_parquet_profile_counts_nulls_as_missing_values(tmp_path):
+    file_path = tmp_path / "with_nulls.parquet"
+    pd.DataFrame(
+        {
+            "annee": pd.array([2015, None, 2016], dtype="Int64"),
+            "horodatage": pd.to_datetime(["2020-01-01 10:00", None, "2021-05-03 08:00"]),
+        }
+    ).to_parquet(file_path)
+    analysis = routine(
+        file_path=str(file_path), num_rows=-1, output_profile=True, save_results=False
+    )
+    for col in ["annee", "horodatage"]:
+        assert analysis["profile"][col]["nb_missing_values"] == 1
+        assert all(top["value"] not in ("nan", "NaT") for top in analysis["profile"][col]["tops"])
 
 
 def test_profile_output_on_file():
@@ -534,6 +678,54 @@ def test_every_chunk_is_analysed(tmp_path):
     assert analysis["columns"]["value"]["format"] == "string"
 
 
+VALID_EMAIL, INVALID_EMAIL = "someone@data.gouv.fr", "not an email"
+
+
+@pytest.mark.parametrize(
+    "first_chunk, next_values, skipna, expected_format",
+    (
+        # email requires 90% of valid values: 170 out of 210 overall, despite a perfect start
+        (
+            [VALID_EMAIL] * 10,
+            ([VALID_EMAIL] * 8 + [INVALID_EMAIL] * 2) * 20,
+            True,
+            "string",
+        ),
+        # 205 out of 210 overall, despite a bad start
+        ([VALID_EMAIL] * 5 + [INVALID_EMAIL] * 5, [VALID_EMAIL] * 200, True, "email"),
+        # missing values are not tested: 95 valid out of the 100 tested values
+        ([""] * 10, [VALID_EMAIL] * 95 + [INVALID_EMAIL] * 5, True, "email"),
+        # 13 valid out of the 15 tested values
+        ([VALID_EMAIL] * 8 + [INVALID_EMAIL] * 2, [VALID_EMAIL] * 5 + [""] * 95, True, "string"),
+        # unless they are not skipped: 96 valid out of 110
+        ([VALID_EMAIL] + [""] * 9, [VALID_EMAIL] * 95 + [INVALID_EMAIL] * 5, False, "string"),
+        # a column empty in its first rows gets its format from the rest of the file: 200 out of 210
+        ([""] * 10, [VALID_EMAIL] * 200, False, "email"),
+    ),
+)
+def test_chunks_score_counts_every_tested_value_of_the_file(
+    tmp_path, first_chunk, next_values, skipna, expected_format
+):
+    chunk_size = 10
+    # longer than a chunk, so the file is read in chunks, the first of which looks nothing like
+    # the rest of the file
+    values = first_chunk + next_values
+    file_path = tmp_path / "data.csv"
+    file_path.write_text("id,value\n" + "".join(f"{k},{value}\n" for k, value in enumerate(values)))
+    with (
+        patch("csv_detective.parsing.csv.CHUNK_SIZE", chunk_size),
+        patch("csv_detective.parsing.columns.CHUNK_SIZE", chunk_size),
+    ):
+        analysis = routine(
+            file_path=str(file_path),
+            num_rows=-1,
+            output_profile=False,
+            save_results=False,
+            skipna=skipna,
+        )
+    assert analysis["columns"]["value"]["format"] == expected_format
+
+
 @pytest.mark.parametrize("nb_rows", (CHUNK_SIZE // 10, CHUNK_SIZE + 1))
 def test_full_nan_column(mocked_responses, nb_rows):
     # we want a file that needs sampling
@@ -730,7 +922,7 @@ def test_parquet_keeps_its_declared_types(tmp_path):
 
 
 def test_parquet_profile_covers_every_batch(tmp_path):
-    # the formats are settled on the first batch, the profile still needs all the others
+    # the profile counts every batch of the file, not only the first one
     pq_path = tmp_path / "ids.parquet"
     pd.DataFrame({"id": range(250)}).to_parquet(pq_path)
     with patch("csv_detective.parsing.columns.CHUNK_SIZE", 10):
