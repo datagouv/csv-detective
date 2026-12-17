@@ -43,7 +43,7 @@ def _testable_values(values: pd.Series, skipna: bool) -> pd.Series:
 def score_column(values: pd.Series, total: float, format: Format) -> float:
     """The share of the column the format reads, 0.0 if it cannot reach its own proportion.
 
-    `values` counts every distinct value of the *whole* column, so the total is known up front:
+    `values` counts every distinct value of the column, so the total is known up front:
     that is what lets us give up as soon as the failures put the threshold out of reach, instead
     of reading every value of every column for every format.
     """
@@ -100,7 +100,7 @@ def score_columns(
     known_columns: dict[str, str] | None = None,
     verbose: bool = False,
 ) -> pd.DataFrame:
-    """Scores every column against every format, from the value counts of the whole file.
+    """Scores every column against every format, from the counts of its distinct values.
 
     `skipped_labels` lists, per column, other formats that are out of the running whatever the
     values hold, so that the expensive field tests are not run on them.
@@ -222,11 +222,9 @@ def test_col_chunks(
         for col in batch.columns:
             col_values[col] = col_values[col].add(count_values(batch[col]), fill_value=0)
 
-    # Formats are scored once, here, on the counts of the whole file rather than chunk by chunk.
-    # Averaging chunk scores gave a short chunk the same weight as a long one, and no format could
-    # ever be ruled out mid-file since the batches left could always bring it back up. With the
-    # totals in hand the score is exact, and a format is dropped as soon as it has failed on more
-    # values than its proportion allows.
+    # formats are scored once, on the counts of the whole file: with the totals in hand the score
+    # is exact, and a format is dropped as soon as it has failed on more values than its
+    # proportion allows, however unrepresentative the first rows of the file are
     return_table = score_columns(
         col_values,
         formats,
@@ -243,7 +241,7 @@ def test_col_chunks(
     handle_empty_columns(return_table)
     if verbose:
         display_logs_depending_process_time(
-            f"Done testing chunks in {round(time() - start, 3)}s", time() - start
+            f"Done reading and scoring the file in {round(time() - start, 3)}s", time() - start
         )
     return return_table, analysis, col_values
 
@@ -295,17 +293,15 @@ def test_parquet_cols(
 ):
     if verbose:
         start = time()
-        logging.info("Testing columns to get formats on chunks")
+        logging.info("Reading the file to count the values of each column")
 
     columns = build_known_columns(table)
     row_hashes_count = pd.Series()
     col_values = {col: pd.Series() for col in columns}
-    # we keep the same chunk size as for csv
-    for idx, batch in enumerate(table.iter_batches(CHUNK_SIZE * 10)):
+    for idx, batch in enumerate(table.iter_batches(CHUNK_SIZE * CHUNKS_PER_BATCH)):
         if verbose:
             logging.info(f"> Reading batch number {idx + 1}")
         str_batch = stringify_parquet_values(parquet_batch_values(batch))
-        # we can't early stop because we need the infos of all batches for some fields
         row_hashes_count = row_hashes_count.add(
             pd.util.hash_pandas_object(str_batch, index=False).value_counts(),
             fill_value=0,
@@ -336,6 +332,6 @@ def test_parquet_cols(
     handle_empty_columns(return_table)
     if verbose:
         display_logs_depending_process_time(
-            f"Done testing chunks in {round(time() - start, 3)}s", time() - start
+            f"Done reading and scoring the file in {round(time() - start, 3)}s", time() - start
         )
-    return return_table.fillna(0), analysis, col_values
+    return return_table, analysis, col_values

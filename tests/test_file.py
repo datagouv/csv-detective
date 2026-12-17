@@ -71,7 +71,8 @@ def _chunked_file(tmp_path, values):
 
 
 def _run_counting_date_tests(file_path, **kwargs):
-    """Runs an analysis over 21 chunks, recording every value the date format was asked about."""
+    """Runs an analysis in chunks of 10 rows, recording every value the date format was asked
+    about."""
     tested = []
     real_is = date_format._is
 
@@ -91,7 +92,7 @@ def _run_counting_date_tests(file_path, **kwargs):
 def test_a_value_is_only_ever_tested_once_per_format(tmp_path):
     # scoring happens once on the counts of the whole file, so a value repeated across chunks
     # costs one test, not one per chunk it appears in
-    values = (["01/01/2024"] * 100 + ["02/02/2024"] * 110)[:210]
+    values = ["01/01/2024"] * 100 + ["02/02/2024"] * 110
     analysis, tested = _run_counting_date_tests(_chunked_file(tmp_path, values))
     assert analysis["columns"]["date"]["format"] == "date"
     assert sorted(tested) == ["01/01/2024", "02/02/2024"]
@@ -183,7 +184,7 @@ def test_a_parquet_column_of_nulls_keeps_the_type_of_its_metadata(tmp_path):
 
 
 def test_parquet_floats_are_read_whatever_their_magnitude(tmp_path):
-    # a longitude a stone's throw from Greenwich is still a longitude
+    # a latitude a stone's throw from the equator is still a latitude
     file_path = tmp_path / "points.parquet"
     pd.DataFrame({"latitude": [48.85, 1e-05, 45.1, 43.6]}).to_parquet(file_path)
     analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
@@ -698,7 +699,7 @@ VALID_EMAIL, INVALID_EMAIL = "someone@data.gouv.fr", "not an email"
         ([VALID_EMAIL] * 8 + [INVALID_EMAIL] * 2, [VALID_EMAIL] * 5 + [""] * 95, True, "string"),
         # unless they are not skipped: 96 valid out of 110
         ([VALID_EMAIL] + [""] * 9, [VALID_EMAIL] * 95 + [INVALID_EMAIL] * 5, False, "string"),
-        # a column empty in the first chunk is tested again once values show up: 200 out of 210
+        # a column empty in its first rows gets its format from the rest of the file: 200 out of 210
         ([""] * 10, [VALID_EMAIL] * 200, False, "email"),
     ),
 )
@@ -921,7 +922,7 @@ def test_parquet_keeps_its_declared_types(tmp_path):
 
 
 def test_parquet_profile_covers_every_batch(tmp_path):
-    # the formats are settled on the first batch, the profile still needs all the others
+    # the profile counts every batch of the file, not only the first one
     pq_path = tmp_path / "ids.parquet"
     pd.DataFrame({"id": range(250)}).to_parquet(pq_path)
     with patch("csv_detective.parsing.columns.CHUNK_SIZE", 10):
