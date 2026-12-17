@@ -121,10 +121,16 @@ def score_columns(
         start_col = time()
         values = _testable_values(raw_values, skipna)
         total = values.sum()
+        known_label = (known_columns or {}).get(col)
         if not total:
-            # an empty column fits every format, including the ones we would otherwise skip:
-            # handle_empty_columns needs to see them all agree to settle the case
-            column_scores[col] = dict.fromkeys(formats, 1.0)
+            column_scores[col] = (
+                # the file's own metadata still tells the type of a column holding only nulls
+                {label: float(label == known_label) for label in formats}
+                if known_label in formats
+                # otherwise an empty column fits every format, including the ones we would skip:
+                # handle_empty_columns needs to see them all agree to settle the case
+                else dict.fromkeys(formats, 1.0)
+            )
             continue
         column_scores[col] = _score_formats(
             values,
@@ -132,7 +138,7 @@ def score_columns(
             formats,
             leaf_labels,
             skipped=(skipped_labels or {}).get(col, set()),
-            known_label=(known_columns or {}).get(col),
+            known_label=known_label,
         )
         if verbose and time() - start_col > 3:
             display_logs_depending_process_time(

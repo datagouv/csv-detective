@@ -168,6 +168,20 @@ def test_parquet_nulls_are_not_values_to_test(tmp_path):
     assert analysis["columns"]["annee"]["format"] == "year"
 
 
+def test_a_parquet_column_of_nulls_keeps_the_type_of_its_metadata(tmp_path):
+    file_path = tmp_path / "nulls.parquet"
+    pd.DataFrame(
+        {
+            "vide": pd.array([None, None, None], dtype="Int64"),
+            "annee": pd.array([2015, 2016, 2017], dtype="Int64"),
+        }
+    ).to_parquet(file_path)
+    analysis = routine(file_path=str(file_path), num_rows=-1, save_results=False)
+    assert analysis["columns"]["vide"]["python_type"] == "int"
+    # and the analysis still validates the file it was made from
+    assert validate(str(file_path), analysis)[0]
+
+
 def test_parquet_floats_are_read_whatever_their_magnitude(tmp_path):
     # a longitude a stone's throw from Greenwich is still a longitude
     file_path = tmp_path / "points.parquet"
