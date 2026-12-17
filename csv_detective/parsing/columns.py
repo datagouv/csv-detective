@@ -102,7 +102,7 @@ def score_columns(
 ) -> pd.DataFrame:
     """Scores every column against every format, from the value counts of the whole file.
 
-    `skipped_labels` lists, per column, the formats that are out of the running whatever the
+    `skipped_labels` lists, per column, other formats that are out of the running whatever the
     values hold, so that the expensive field tests are not run on them.
 
     Some formats are more specific versions of others (``float`` → ``latitude_wgs`` →
@@ -137,8 +137,15 @@ def score_columns(
             total,
             formats,
             leaf_labels,
-            skipped=(skipped_labels or {}).get(col, set()),
             known_label=known_label,
+            skipped={
+                # mandatory_label formats are zeroed out at the end if the label doesn't match,
+                # so there's no point running the expensive field tests on those columns
+                label
+                for label, fmt in formats.items()
+                if fmt.mandatory_label and fmt.is_valid_label(col) == 0
+            }
+            | (skipped_labels or {}).get(col, set()),
         )
         if verbose and time() - start_col > 3:
             display_logs_depending_process_time(
@@ -224,16 +231,6 @@ def test_col_chunks(
         col_values,
         formats,
         skipna=skipna,
-        skipped_labels={
-            # mandatory_label formats are zeroed out at the end if the label doesn't match,
-            # so there's no point running the expensive field tests on those columns
-            col: {
-                fmt_label
-                for fmt_label, fmt in formats.items()
-                if fmt.mandatory_label and fmt.is_valid_label(col) == 0
-            }
-            for col in table.columns
-        },
         verbose=verbose,
     )
     analysis["nb_duplicates"] = sum(row_hashes_count > 1)
@@ -325,14 +322,8 @@ def test_parquet_cols(
         formats,
         skipna=skipna,
         skipped_labels={
-            # the metadata gives the type away, so only the formats of that type can apply, and
-            # mandatory_label formats are zeroed out at the end if the label doesn't match anyway
-            col: {
-                fmt_label
-                for fmt_label, fmt in formats.items()
-                if fmt.python_type != pytype
-                or (fmt.mandatory_label and fmt.is_valid_label(col) == 0)
-            }
+            # the metadata gives the type away, so only the formats of that type can apply
+            col: {fmt_label for fmt_label, fmt in formats.items() if fmt.python_type != pytype}
             for col, pytype in columns.items()
         },
         known_columns=columns,
