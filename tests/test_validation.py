@@ -337,3 +337,57 @@ def test_validation_with_custom_na(nb_rows):
             na_values=[new_na],
         )
     assert is_valid
+
+
+def _profile_after_validation(tmp_path, previous_content: str, content: str) -> tuple[dict, dict]:
+    """Analyse `previous_content`, then validate `content` against that analysis.
+    Returns the validated analysis, and the one `routine` gives on `content`."""
+    (tmp_path / "previous.csv").write_text(previous_content)
+    (tmp_path / "file.csv").write_text(content)
+    kwargs = {"output_profile": True, "num_rows": -1, "save_results": False}
+    previous_analysis = routine(str(tmp_path / "previous.csv"), **kwargs)
+    validated = validate_then_detect(
+        str(tmp_path / "file.csv"), previous_analysis=previous_analysis, **kwargs
+    )
+    return validated, routine(str(tmp_path / "file.csv"), **kwargs)
+
+
+@pytest.mark.parametrize(
+    "fmt,values",
+    (
+        ("int", ["5", "7", "8"]),
+        ("float", ["5.5", "7.2", "8.1"]),
+        ("date", ["2024-01-01", "2024-02-01", "2024-03-01"]),
+        ("bool", ["true", "false", "true"]),
+    ),
+)
+def test_validate_then_detect_with_a_now_empty_column(tmp_path, fmt, values):
+    previous = "id;vide\n" + "".join(f"{k};{v}\n" for k, v in enumerate(values))
+    empty = "id;vide\n" + "".join(f"{k};\n" for k in range(len(values)))
+    validated, _ = _profile_after_validation(tmp_path, previous, empty)
+    assert validated["columns"]["vide"]["format"] == fmt
+    profile = validated["profile"]["vide"]
+    assert profile["nb_missing_values"] == len(values)
+    assert profile["tops"] == []
+    if fmt in ("int", "float"):
+        assert all(profile[stat] is None for stat in ("min", "max", "mean", "std"))
+
+
+def test_validate_then_detect_profiles_string_columns(tmp_path):
+    content = "id;nom\n1;a\n2;\n3;c\n"
+    validated, expected = _profile_after_validation(tmp_path, content, content)
+    assert validated["columns"]["nom"]["format"] == "string"
+    for key in ("tops", "nb_missing_values"):
+        assert validated["profile"]["nom"][key] == expected["profile"]["nom"][key]
+    for key in ("categorical", "unique_values"):
+        assert validated[key] == expected[key]
+
+
+def test_validate_then_detect_with_a_column_empty_in_a_chunk(tmp_path):
+    content = "id;nb\n" + "".join(f"{k};{k if k >= 10 else ''}\n" for k in range(30))
+    with patch("csv_detective.validate.VALIDATION_CHUNK_SIZE", 10):
+        validated, expected = _profile_after_validation(tmp_path, content, content)
+    assert validated["columns"]["nb"]["format"] == "int"
+    assert validated["profile"]["nb"]["nb_missing_values"] == 10
+    for key in ("min", "max", "mean", "nb_missing_values"):
+        assert validated["profile"]["nb"][key] == expected["profile"]["nb"][key]

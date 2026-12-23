@@ -199,6 +199,15 @@ def validate(
             for col_name, detected in previous_analysis["columns"].items():
                 if verbose:
                     logging.info(f"  - Testing {col_name} for {detected['format']}")
+                # counted before any `continue`: the profile needs every column, every chunk
+                col_values[col_name] = (
+                    col_values[col_name]
+                    .add(
+                        str_chunk[col_name].value_counts(dropna=False),
+                        fill_value=0,
+                    )
+                    .rename_axis(col_name)
+                )  # rename_axis because *sometimes* pandas doesn't pass on the column's name ¯\_(ツ)_/¯
                 if detected["format"] == "string":
                     # no test for columns that have not been recognized as a specific format
                     continue
@@ -235,14 +244,6 @@ def validate(
                     return False, None, None
                 checked_values[col_name] += len(to_check)
                 valid_values[col_name] += chunk_valid_values
-                col_values[col_name] = (
-                    col_values[col_name]
-                    .add(
-                        str_chunk[col_name].value_counts(dropna=False),
-                        fill_value=0,
-                    )
-                    .rename_axis(col_name)
-                )  # rename_axis because *sometimes* pandas doesn't pass on the column's name ¯\_(ツ)_/¯
             del chunk
             del str_chunk
     except (*LOAD_FAILURES, TypeError) as e:
