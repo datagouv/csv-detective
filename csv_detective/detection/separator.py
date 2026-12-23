@@ -1,9 +1,14 @@
 import csv
 import logging
+import re
 from time import time
 from typing import TextIO
 
 from csv_detective.utils import display_logs_depending_process_time
+
+POSSIBLE_SEPARATORS = [";", ",", "|", "\t"]
+# a quoted field, from one separator (or the start of the line) to the next (or the end)
+QUOTED_FIELD = re.compile(r'(?<![^;,|\t])"(?:[^"]|"")*"(?![^;,|\t\r\n])')
 
 
 def detect_separator(file: TextIO, verbose: bool = False) -> str:
@@ -15,10 +20,10 @@ def detect_separator(file: TextIO, verbose: bool = False) -> str:
         start = time()
         logging.info("Detecting separator")
     file.seek(0)
-    header = file.readline()
-    possible_separators = [";", ",", "|", "\t"]
+    # what is inside quotes is part of a column name, not a separator
+    header = QUOTED_FIELD.sub("", file.readline())
     sep_count = {}
-    for sep in possible_separators:
+    for sep in POSSIBLE_SEPARATORS:
         sep_count[sep] = header.count(sep)
     sep = max(sep_count, key=lambda k: sep_count[k])
     # testing that the first 10 (arbitrary) rows all have the same number of fields
