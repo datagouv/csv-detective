@@ -1,5 +1,6 @@
 import json
 from datetime import date, datetime
+from io import StringIO
 from tempfile import NamedTemporaryFile
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +9,7 @@ import pytest
 import responses
 
 from csv_detective import routine
+from csv_detective.detection.separator import detect_separator
 from csv_detective.output.profile import create_profile
 from csv_detective.parsing.csv import CHUNK_SIZE
 from csv_detective.utils import sanitize_for_json
@@ -239,6 +241,19 @@ def test_exception_malformed_columns(mocked_responses):
         mock_urlopen.return_value = mock_response
         with pytest.raises(ValueError):
             routine(file_path=url)
+
+
+@pytest.mark.parametrize(
+    "header,row,separator",
+    (
+        ('"Nom, prénom, âge";"Date, heure";code', "a;b;c", ";"),
+        ('"Prix (€; HT)","Prix (€; TTC)",code', "a,b,c", ","),
+        ('"Le ""nom, prénom"", complet";code', "a;b", ";"),
+        ("nom;prénom;code", "a;b;c", ";"),
+    ),
+)
+def test_separator_is_not_read_inside_quoted_column_names(header, row, separator):
+    assert detect_separator(StringIO(f"{header}\n{row}\n")) == separator
 
 
 def test_code_dep_reg_on_file():
