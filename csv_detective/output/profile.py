@@ -55,25 +55,28 @@ def create_profile(
                 }
             else:
                 cast_col = _col_values[c].reset_index()
-                if cast_col.columns[1] != "count":
-                    cast_col.columns = [c, "count"]
+                cast_col.columns = [c, "count"]
                 cast_col = cast_col.loc[cast_col[c].notna()]
-                cast_col[c] = (
-                    cast_col[c].astype(pd.Int64Dtype())
-                    if columns[c]["python_type"] == "int"
-                    else cast_col[c].apply(
-                        lambda x: float_casting(x) if isinstance(x, str) else pd.NA
+                if cast_col.empty:
+                    # the column only has missing values in this file
+                    stats = {"min": None, "mean": None, "max": None, "std": None}
+                else:
+                    cast_col[c] = (
+                        cast_col[c].astype(pd.Int64Dtype())
+                        if columns[c]["python_type"] == "int"
+                        else cast_col[c].apply(
+                            lambda x: float_casting(x) if isinstance(x, str) else pd.NA
+                        )
                     )
-                )
-                stats = {
-                    "min": cast_col[c].min(),
-                    "mean": (cast_col[c] * cast_col["count"]).sum() / sum(cast_col["count"]),
-                    "max": cast_col[c].max(),
-                }
-                stats["std"] = np.sqrt(
-                    sum(cast_col["count"] * (cast_col[c] - stats["mean"]) ** 2)
-                    / sum(cast_col["count"])
-                )
+                    stats = {
+                        "min": cast_col[c].min(),
+                        "mean": (cast_col[c] * cast_col["count"]).sum() / sum(cast_col["count"]),
+                        "max": cast_col[c].max(),
+                    }
+                    stats["std"] = np.sqrt(
+                        sum(cast_col["count"] * (cast_col[c] - stats["mean"]) ** 2)
+                        / sum(cast_col["count"])
+                    )
             profile[c].update(**stats)
             del cast_col
         # for all formats we want most frequent values, nb unique values and nb missing values
